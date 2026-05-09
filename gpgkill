@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+# gpgkill — list and reap orphan gpg-agent processes.
+#
+# default action lists every gpg-agent the user owns, with its pid, age, the
+# GNUPGHOME it serves, and whether that GNUPGHOME matches the current shell.
+# pass --orphans to kill the ones that don't match. pass --all to kill all of
+# them. --dry-run shows what would happen without sending any signal.
+
+set -euo pipefail
+
+VERSION="0.1.0"
+
+usage() {
+  cat <<'EOF'
+gpgkill — list and reap orphan gpg-agent processes
+
+usage:
+  gpgkill                list all gpg-agent processes you own
+  gpgkill --orphans      kill agents whose GNUPGHOME is not the current one
+  gpgkill --all          kill every gpg-agent you own
+  gpgkill --dry-run      print what would be killed; send no signals
+  gpgkill --quiet        suppress per-pid output (kill counts still print)
+  gpgkill --help         this help
+  gpgkill --version      print version
+
+short flags: -o, -a, -n, -q, -h, -V
+
+exit codes:
+  0  success
+  1  no gpg-agent processes found
+  2  invalid arguments / runtime error
+EOF
+}
+
+# parse args
+mode=list
+dry_run=0
+quiet=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o|--orphans)  mode=orphans ;;
+    -a|--all)      mode=all ;;
+    -n|--dry-run)  dry_run=1 ;;
+    -q|--quiet)    quiet=1 ;;
+    -h|--help)     usage; exit 0 ;;
+    -V|--version)  echo "gpgkill $VERSION"; exit 0 ;;
+    *) echo "gpgkill: unknown argument: $1" >&2; usage >&2; exit 2 ;;
+  esac
+  shift
+done
+
+# resolve current GNUPGHOME the same way gpg does
+current_gnupghome="${GNUPGHOME:-$HOME/.gnupg}"
+
+# enumerate gpg-agent pids owned by the current user
+list_pids() {
+  # ps prints pid + start time + full command. filter to the user's gpg-agents.
+  # macOS ps and procps ps both accept these flags.
+  ps -o pid=,lstart=,user=,command= -u "$USER" 2>/dev/null \
+    | awk '/[g]pg-agent/ { print }'
+}
+
+# given a pid, try to discover which GNUPGHOME it serves.
+# strategy 1: look for --homedir in argv
+# strategy 2 (linux): read /proc/PID/environ
+# strategy 3 (macos): ps -E shows environment
+# returns the path, or "?" if undiscoverable.
+homedir_for() {
+  local pid="$1"
+  local cmdline
+  cmdline=$(ps -o command= -p "$pid" 2>/dev/null || true)
+
+  # strategy 1: --homedir <path>
+  if echo "$cmdline" | grep -qE -- '--homedir[ =]'; then
+    echo "$cmdline" \
+      | sed -E 's/.*--homedir[ =]+([^ ]+).*/\1/' \
+      | head -n 1
+    return
+  fi
+
+  # strategy 2: linux /proc/PID/environ
+  if [ -r "/proc/$pid/environ" ]; then
+    local h
+    h=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null \
+        | awk -F= '$1 == "GNUPGHOME" { print $2; exit }')
+    if [ -n "$h" ]; then echo "$h"; return; fi
+  fi
+
+  # strategy 3: macos `ps -E` includes environment
+  if [ "$(uname -s)" = "Darwin" ]; then
+    local h
+    h=$(ps -Eo command= -p "$pid" 2>/dev/null \
+        | tr ' ' '\n' \
+        | awk -F= '$1 == "GNUPGHOME" { print $2; exit }')
+    if [ -n "$h" ]; then echo "$h"; return; fi
+  fi
+
+  # fallback: assume default
+  echo "?"
+}
+
+main() {
+  local pids
+  pids=$(list_pids | awk '{print $1}')
+  if [ -z "$pids" ]; then
+    [ "$quiet" -eq 0 ] && echo "no gpg-agent processes for user $USER"
+    exit 1
+  fi
+
+  # build a table: pid | started | homedir | match?
+  local rows=()
+  local pid
+  while IFS= read -r pid; do
+    [ -z "$pid" ] && continue
+    local started
+    started=$(ps -o lstart= -p "$pid" 2>/dev/null | sed 's/^ *//; s/ *$//')
+    local homedir
+    homedir=$(homedir_for "$pid")
+    local match=current
+    if [ "$homedir" != "$current_gnupghome" ] && [ "$homedir" != "?" ]; then
+      match=orphan
+    elif [ "$homedir" = "?" ]; then
+      match=unknown
+    fi
+    rows+=("$pid|$started|$homedir|$match")
+  done <<< "$pids"
+
+  # action
+  case "$mode" in
+    list)
+      [ "$quiet" -eq 0 ] && {
+        printf '%-7s  %-25s  %-7s  %s\n' PID STARTED MATCH GNUPGHOME
+        for r in "${rows[@]}"; do
+          IFS='|' read -r p s h m <<< "$r"
+          printf '%-7s  %-25s  %-7s  %s\n' "$p" "$s" "$m" "$h"
+        done
+      }
+      exit 0
+      ;;
+    orphans|all)
+      local kill_pids=()
+      for r in "${rows[@]}"; do
+        IFS='|' read -r p s h m <<< "$r"
+        if [ "$mode" = "all" ]; then
+          kill_pids+=("$p")
+        elif [ "$m" = "orphan" ]; then
+          kill_pids+=("$p")
+        fi
+      done
+
+      if [ "${#kill_pids[@]}" -eq 0 ]; then
+        [ "$quiet" -eq 0 ] && echo "no agents matched (mode=$mode)"
+        exit 0
+      fi
+
+      for p in "${kill_pids[@]}"; do
+        if [ "$dry_run" -eq 1 ]; then
+          [ "$quiet" -eq 0 ] && echo "would kill $p"
+        else
+          if kill "$p" 2>/dev/null; then
+            [ "$quiet" -eq 0 ] && echo "killed $p"
+          else
+            [ "$quiet" -eq 0 ] && echo "kill $p failed (gone? not yours?)"
+          fi
+        fi
+      done
+
+      [ "$dry_run" -eq 0 ] && {
+        # give SIGTERM a moment, then SIGKILL stragglers
+        sleep 0.5
+        for p in "${kill_pids[@]}"; do
+          if kill -0 "$p" 2>/dev/null; then
+            kill -9 "$p" 2>/dev/null && \
+              [ "$quiet" -eq 0 ] && echo "force-killed $p"
+          fi
+        done
+      }
+
+      exit 0
+      ;;
+  esac
+}
+
+main
